@@ -9,7 +9,6 @@ import accountService from './account-service';
 import BizError from '../error/biz-error';
 import emailUtils from '../utils/email-utils';
 import fileUtils from '../utils/file-utils';
-import { Resend } from 'resend';
 import attService from './att-service';
 import { parseHTML } from 'linkedom';
 import userService from './user-service';
@@ -25,6 +24,11 @@ import { att } from '../entity/att';
 import telegramService from './telegram-service';
 import webhookService from './webhook-service';
 import forwardMime from '../utils/forward-mime';
+
+const MAILTRAP_SEND_URL = 'https://send.api.mailtrap.io/api/send';
+const MAILTRAP_BATCH_URL = 'https://send.api.mailtrap.io/api/batch';
+const MAILTRAP_USER_AGENT = 'cloud-mail/1.0';
+const MAILTRAP_BATCH_LIMIT = 500;
 
 const emailService = {
 
@@ -411,11 +415,11 @@ const emailService = {
 		}
 
 		const domain = emailUtils.getDomain(accountRow.email);
-		const resendToken = resendTokens[domain];
+		const mailtrapToken = resendTokens[domain];
 		const useCloudflareEmail = !!c.env.email;
 
 		//如果接收方存在站外邮箱，又没有发信服务
-		if (!useCloudflareEmail && !resendToken && !allInternal) {
+		if (!useCloudflareEmail && !mailtrapToken && !allInternal) {
 			throw new BizError(t('noSendProvider'));
 		}
 
@@ -461,7 +465,7 @@ const emailService = {
 		const separate = params.manyType === 'divide';
 		// sendParams 用于渠道请求，saveParams 保留保存记录所需的账号、权限和附件数据。
 		const context = {
-			separate, allInternal, useCloudflareEmail, resendToken, sendParams,
+			separate, allInternal, useCloudflareEmail, mailtrapToken, sendParams,
 			saveParams: {
 				accountId, userId, name, subject, text, html,
 				sendEmail: accountRow.email,
@@ -471,14 +475,14 @@ const emailService = {
 			}
 		};
 
-		// 全部站内收件人走本地投递；存在站外收件人时优先 CF，其次 Resend。
+		// 全部站内收件人走本地投递；存在站外收件人时优先 CF，其次 Mailtrap。
 		let deliveries;
 		if (allInternal) {
 			deliveries = this.sendInternal(c, context);
 		} else if (useCloudflareEmail) {
 			deliveries = this.sendCloudflare(c, context);
 		} else {
-			deliveries = this.sendResend(c, context);
+			deliveries = this.sendMailtrap(c, context);
 		}
 
 		const emailResults = [];
@@ -545,20 +549,16 @@ const emailService = {
 		}
 	},
 
-	// Resend 分开发送一次最多提交 100 封独立邮件，普通发送仍调用单封接口。
-	async *sendResend(c, { separate, resendToken, sendParams, saveParams }) {
-		if (separate && sendParams.receiveEmail.length > 100) {
+	// Mailtrap 分开发送通过 /api/batch 一次最多提交 500 封独立邮件（支持附件），普通发送调用 /api/send。
+	async *sendMailtrap(c, { separate, mailtrapToken, sendParams, saveParams }) {
+		if (separate && sendParams.receiveEmail.length > MAILTRAP_BATCH_LIMIT) {
 			throw new BizError(t('resendRecipientLimit'));
-		}
-		// 批量接口不支持附件，包含正文转换得到的内嵌附件。
-		if (separate && sendParams.attachments.length > 0) {
-			throw new BizError(t('resendSeparateAttachments'));
 		}
 		let result;
 		try {
 			result = separate
-				? await this.sendBatchByResend(resendToken, sendParams)
-				: await this.sendByResend(resendToken, sendParams);
+				? await this.sendBatchByMailtrap(mailtrapToken, sendParams)
+				: await this.sendByMailtrap(mailtrapToken, sendParams);
 		} catch (error) {
 			if (!separate) throw error;
 			yield { error: { message: error.message } };
@@ -568,19 +568,41 @@ const emailService = {
 			yield { error: result.error };
 			return;
 		}
-		// 严格校验模式下，批量返回的邮件 ID 按提交顺序对应各收件人。
-		const items = separate
-			? sendParams.receiveEmail.map((address, index) => ({
-				receiveEmail: [address], id: result.data.data[index].id
-			}))
-			: [{ receiveEmail: sendParams.receiveEmail, id: result.data?.id }];
-		const emails = [];
-		for (const item of items) {
-			emails.push(await this.saveSentEmail(c, {
-				...saveParams, receiveEmail: item.receiveEmail, providerId: item.id
-			}));
+		if (separate) {
+			// /api/batch 在部分失败时仍返回 HTTP 200，需逐项检查 responses 并保留成功记录。
+			const responses = Array.isArray(result.data?.responses) ? result.data.responses : [];
+			const emails = [];
+			const batchErrors = [];
+			for (let index = 0; index < sendParams.receiveEmail.length; index++) {
+				const address = sendParams.receiveEmail[index];
+				const item = responses[index];
+				if (item?.success) {
+					emails.push(await this.saveSentEmail(c, {
+						...saveParams,
+						receiveEmail: [address],
+						providerId: item.message_ids?.[0] || null
+					}));
+				} else {
+					const errMsg = Array.isArray(item?.errors) && item.errors.length > 0
+						? item.errors.join('; ')
+						: 'Mailtrap batch send failed';
+					batchErrors.push(`${address}: ${errMsg}`);
+				}
+			}
+			if (emails.length > 0) {
+				yield { emails };
+			}
+			if (batchErrors.length > 0) {
+				yield { error: { message: batchErrors.join('; ') } };
+			}
+			return;
 		}
-		yield { emails };
+		const emailResult = await this.saveSentEmail(c, {
+			...saveParams,
+			receiveEmail: sendParams.receiveEmail,
+			providerId: result.data?.message_ids?.[0] || null
+		});
+		yield { emails: [emailResult] };
 	},
 
 	// 三个渠道共用的发件记录保存：恢复正文图片 URL、保存附件并更新发送计数。
@@ -636,24 +658,16 @@ const emailService = {
 		return emailResult;
 	},
 
-	// 附件已在 Resend 处理器中校验，批量接口为每位收件人构造独立邮件。
-	async sendBatchByResend(resendToken, params) {
-		const resend = new Resend(resendToken);
-		const sendForm = {
-			from: `${params.name} <${params.accountEmail}>`,
-			subject: params.subject,
-			text: params.text,
-			html: params.html
+	// Mailtrap 批量接口支持通过 base 共享发件人、主题、正文与附件，requests 为每位收件人指定独立收件地址。
+	async sendBatchByMailtrap(mailtrapToken, params) {
+		const base = await this.buildMailtrapPayload(params, false);
+		const payload = {
+			base,
+			requests: params.receiveEmail.map(address => ({
+				to: [{ email: address }]
+			}))
 		};
-		if (params.sendType === 'reply' && params.messageId) {
-			sendForm.headers = {
-				'in-reply-to': params.messageId,
-				'references': params.messageId
-			};
-		}
-		return resend.batch.send(params.receiveEmail.map(address => ({
-			...sendForm, to: [address]
-		})), { batchValidation: 'strict' });
+		return await this.postMailtrap(MAILTRAP_BATCH_URL, mailtrapToken, payload);
 	},
 
 	async sendByCloudflareEmail(c, params) {
@@ -692,26 +706,85 @@ const emailService = {
 		};
 	},
 
-	async sendByResend(resendToken, params) {
-		const resend = new Resend(resendToken);
+	async sendByMailtrap(mailtrapToken, params) {
+		const payload = await this.buildMailtrapPayload(params, true);
+		return await this.postMailtrap(MAILTRAP_SEND_URL, mailtrapToken, payload);
+	},
 
-		const sendForm = {
-			from: `${params.name} <${params.accountEmail}>`,
-			to: [...params.receiveEmail],
-			subject: params.subject,
-			text: params.text,
-			html: params.html,
-			attachments: await this.toResendAttachments(params.attachments)
+	async buildMailtrapPayload(params, includeRecipients = true) {
+		const payload = {
+			from: {
+				email: params.accountEmail,
+				name: params.name
+			},
+			subject: params.subject
 		};
 
-		if (params.sendType === 'reply') {
-			sendForm.headers = {
-				'in-reply-to': params.messageId,
-				'references': params.messageId
+		if (includeRecipients) {
+			payload.to = params.receiveEmail.map(email => ({ email }));
+		}
+
+		if (params.text) {
+			payload.text = params.text;
+		}
+
+		if (params.html) {
+			payload.html = params.html;
+		}
+
+		const attachments = await this.toMailtrapAttachments(params.attachments);
+		if (attachments.length > 0) {
+			payload.attachments = attachments;
+		}
+
+		if (params.sendType === 'reply' && params.messageId) {
+			payload.headers = {
+				'In-Reply-To': params.messageId,
+				'References': params.messageId
 			};
 		}
 
-		return await resend.emails.send(sendForm);
+		return payload;
+	},
+
+	async postMailtrap(url, mailtrapToken, payload) {
+		const response = await fetch(url, {
+			method: 'POST',
+			headers: {
+				'Authorization': `Bearer ${mailtrapToken}`,
+				'Content-Type': 'application/json',
+				'User-Agent': MAILTRAP_USER_AGENT
+			},
+			body: JSON.stringify(payload)
+		});
+
+		const rawText = await response.text();
+		let data = null;
+		if (rawText) {
+			try {
+				data = JSON.parse(rawText);
+			} catch {
+				data = null;
+			}
+		}
+
+		if (!response.ok || data?.success === false) {
+			let message = `Mailtrap API error (${response.status})`;
+			if (Array.isArray(data?.errors) && data.errors.length > 0) {
+				message = data.errors.join('; ');
+			} else if (typeof data?.errors === 'string' && data.errors) {
+				message = data.errors;
+			} else if (data?.error) {
+				message = data.error;
+			} else if (data?.message) {
+				message = data.message;
+			} else if (rawText) {
+				message = rawText.slice(0, 200);
+			}
+			return { error: { message } };
+		}
+
+		return { data };
 	},
 
 	async toCloudflareAttachments(attachments) {
@@ -733,7 +806,7 @@ const emailService = {
 		});
 	},
 
-	async toResendAttachments(attachments = []) {
+	async toMailtrapAttachments(attachments = []) {
 		const result = [];
 
 		for (const attachment of attachments) {
@@ -742,11 +815,18 @@ const emailService = {
 				continue;
 			}
 
-			result.push({
-				...attachment,
+			const item = {
 				content,
-				contentType: attachment.contentType || attachment.mimeType || attachment.type || 'application/octet-stream'
-			});
+				filename: attachment.filename,
+				type: attachment.contentType || attachment.mimeType || attachment.type || 'application/octet-stream',
+				disposition: attachment.contentId ? 'inline' : 'attachment'
+			};
+
+			if (attachment.contentId) {
+				item.content_id = attachment.contentId.replace(/^<|>$/g, '');
+			}
+
+			result.push(item);
 		}
 
 		return result;

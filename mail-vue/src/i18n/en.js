@@ -177,7 +177,7 @@ const en = {
     autoRefresh: 'Auto refresh',
     autoRefreshDesc: 'Automatically fetch the latest emails from the server',
     sendEmail: 'Send email',
-    resendToken: 'Resend token',
+    resendToken: 'Mailtrap token',
     cloudflareEmailSending: 'Cloudflare email sending',
     blackList: 'Blocklist',
     autoClean: 'Auto cleanup',
