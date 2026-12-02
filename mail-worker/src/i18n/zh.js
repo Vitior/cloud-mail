@@ -30,6 +30,7 @@ const zh = {
 	imageAttLimit: '图片不能超过10个',
 	attLimit: '附件不能超过10个',
 	resendRecipientLimit: 'Mailtrap 分开发送最多支持500位收件人',
+	recipientLimit: '收件人、抄送和密送合计不能超过50个',
 	resendSeparateAttachments: 'Mailtrap 分开发送附件超出限制',
 	pwdLengthLimit: '密码长度超出限制',
 	emailLengthLimit: '邮箱长度超出限制',
